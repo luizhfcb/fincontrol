@@ -69,6 +69,13 @@ export default function More() {
       title: 'Categorias personalizadas',
       sub: `${modules.categories.length} cadastradas`,
     },
+    {
+      to: '/mais/whatsapp',
+      icon: 'sparkles',
+      tone: 'green',
+      title: 'WhatsApp & Muse AI',
+      sub: 'Lance gastos e entradas pelo WhatsApp',
+    },
   ];
 
   const onReset = async () => {

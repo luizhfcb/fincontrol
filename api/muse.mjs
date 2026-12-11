@@ -8,10 +8,10 @@ import {
   visibleWalletsForUser,
 } from '../src/core/family.js';
 import {
-  authenticateRequest,
   buildMuseContext,
   buildOpenApiSpec,
   parseServiceAccount,
+  resolveAuthenticatedUid,
   validateMuseTransaction,
 } from '../src/core/muse-api.mjs';
 
@@ -352,27 +352,50 @@ export default async function handler(req, res) {
     return;
   }
 
-  const auth = authenticateRequest(req.headers?.authorization, process.env);
-  if (!auth.ok) {
-    res.status(auth.status).json({ ok: false, error: auth.error });
-    return;
-  }
-
   try {
-    const db = getDb();
+    let db = null;
+    const ensureDb = () => {
+      if (!db) db = getDb();
+      return db;
+    };
+
+    const lookupTokenHash = async (tokenHash) => {
+      const snap = await ensureDb().collection('apiTokens').doc(tokenHash).get();
+      if (!snap.exists) return null;
+      return snap.data() || null;
+    };
+
+    const auth = await resolveAuthenticatedUid(req.headers?.authorization, {
+      env: process.env,
+      lookupTokenHash,
+    });
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
+
+    const firestore = ensureDb();
+
+    if (auth.source === 'firestore' && auth.tokenHash) {
+      firestore
+        .collection('apiTokens')
+        .doc(auth.tokenHash)
+        .update({ lastUsedAt: new Date().toISOString() })
+        .catch(() => {});
+    }
 
     if (req.method === 'GET') {
-      await handleGetContext(db, auth.uid, query, res);
+      await handleGetContext(firestore, auth.uid, query, res);
       return;
     }
 
     if (req.method === 'POST') {
-      await handleCreateTransaction(db, auth.uid, req, res);
+      await handleCreateTransaction(firestore, auth.uid, req, res);
       return;
     }
 
     if (req.method === 'DELETE') {
-      await handleDeleteTransaction(db, auth.uid, query, req, res);
+      await handleDeleteTransaction(firestore, auth.uid, query, req, res);
     }
   } catch (err) {
     console.error('[api/muse]', err?.message || 'Erro inesperado');

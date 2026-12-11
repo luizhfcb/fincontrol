@@ -111,11 +111,29 @@ export function parseServiceAccount(raw) {
 }
 
 /**
- * Autentica requisições via Authorization: Bearer <token> usando timingSafeEqual.
- * Suporta modo usuário único (FINCONTROL_MUSE_TOKEN + FINCONTROL_USER_UID)
- * e modo multi-usuário opcional (FINCONTROL_MUSE_USERS como mapa JSON { token: uid }).
+ * Extrai o token bruto de um cabeçalho `Authorization: Bearer <token>`.
+ * Retorna a string do token sem espaços extras ou `null` se ausente/malformado.
  */
-export function authenticateRequest(authHeader, env = {}) {
+export function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  if (!match) return null;
+  const token = match[1].trim();
+  return token || null;
+}
+
+/**
+ * Calcula o hash SHA-256 em hexadecimal minúsculo (64 caracteres) de um token de API.
+ * Usado como ID do documento na coleção `apiTokens/{tokenHash}` no Firestore.
+ */
+export function hashApiToken(rawToken) {
+  if (typeof rawToken !== 'string' || !rawToken.trim()) {
+    throw new Error('Token inválido para geração de hash.');
+  }
+  return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+function parseStaticEnvTokens(env = {}) {
   const tokenMap = [];
 
   const rawUsers = typeof env?.FINCONTROL_MUSE_USERS === 'string'
@@ -147,7 +165,29 @@ export function authenticateRequest(authHeader, env = {}) {
     tokenMap.push([singleToken, singleUid]);
   }
 
-  if (tokenMap.length === 0) {
+  return { ok: true, tokenMap };
+}
+
+function matchStaticEnvToken(providedToken, tokenMap) {
+  let matchedUid = null;
+  for (const [expectedToken, uid] of tokenMap) {
+    if (safeTokenEqual(providedToken, expectedToken)) {
+      matchedUid = uid;
+    }
+  }
+  return matchedUid;
+}
+
+/**
+ * Autentica requisições via Authorization: Bearer <token> usando timingSafeEqual.
+ * Suporta fallback estático por variável de ambiente: modo usuário único
+ * (FINCONTROL_MUSE_TOKEN + FINCONTROL_USER_UID) e modo multi-usuário (FINCONTROL_MUSE_USERS).
+ */
+export function authenticateRequest(authHeader, env = {}) {
+  const parsed = parseStaticEnvTokens(env);
+  if (!parsed.ok) return parsed;
+
+  if (parsed.tokenMap.length === 0) {
     return {
       ok: false,
       status: 500,
@@ -159,24 +199,71 @@ export function authenticateRequest(authHeader, env = {}) {
     return { ok: false, status: 401, error: 'Cabeçalho Authorization ausente.' };
   }
 
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  const providedToken = match ? match[1].trim() : '';
+  const providedToken = extractBearerToken(authHeader);
   if (!providedToken) {
     return { ok: false, status: 401, error: 'Token Bearer ausente ou malformado.' };
   }
 
-  let matchedUid = null;
-  for (const [expectedToken, uid] of tokenMap) {
-    if (safeTokenEqual(providedToken, expectedToken)) {
-      matchedUid = uid;
-    }
-  }
-
+  const matchedUid = matchStaticEnvToken(providedToken, parsed.tokenMap);
   if (!matchedUid) {
     return { ok: false, status: 401, error: 'Token de autenticação inválido.' };
   }
 
   return { ok: true, uid: matchedUid };
+}
+
+/**
+ * Resolve o UID autenticado para requisições da API Muse:
+ * 1. Verifica cabeçalho Bearer.
+ * 2. Se houver variáveis estáticas configuradas e o token bater (timing-safe), retorna source: 'env'.
+ * 3. Caso contrário, calcula SHA-256 do token e consulta `lookupTokenHash(tokenHash)` (Firestore `apiTokens/{tokenHash}`).
+ */
+export async function resolveAuthenticatedUid(authHeader, { env = {}, lookupTokenHash } = {}) {
+  const parsed = parseStaticEnvTokens(env);
+  if (!parsed.ok) return parsed;
+
+  const hasStaticEnv = parsed.tokenMap.length > 0;
+  const hasLookup = typeof lookupTokenHash === 'function';
+
+  if (!hasStaticEnv && !hasLookup) {
+    return {
+      ok: false,
+      status: 500,
+      error: 'Autenticação Muse não configurada no servidor.',
+    };
+  }
+
+  if (typeof authHeader !== 'string') {
+    return { ok: false, status: 401, error: 'Cabeçalho Authorization ausente.' };
+  }
+
+  const providedToken = extractBearerToken(authHeader);
+  if (!providedToken) {
+    return { ok: false, status: 401, error: 'Token Bearer ausente ou malformado.' };
+  }
+
+  if (hasStaticEnv) {
+    const matchedUid = matchStaticEnvToken(providedToken, parsed.tokenMap);
+    if (matchedUid) {
+      return { ok: true, uid: matchedUid, source: 'env' };
+    }
+  }
+
+  if (!hasLookup) {
+    return { ok: false, status: 401, error: 'Token de autenticação inválido ou revogado.' };
+  }
+
+  const tokenHash = hashApiToken(providedToken);
+  const record = await lookupTokenHash(tokenHash);
+  const resolvedUid = record && typeof record === 'object' && typeof record.uid === 'string'
+    ? record.uid.trim()
+    : '';
+
+  if (resolvedUid) {
+    return { ok: true, uid: resolvedUid, tokenHash, source: 'firestore' };
+  }
+
+  return { ok: false, status: 401, error: 'Token de autenticação inválido ou revogado.' };
 }
 
 /**

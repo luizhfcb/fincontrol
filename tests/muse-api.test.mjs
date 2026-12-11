@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import museHandler from '../api/muse.mjs';
 import {
   authenticateRequest,
   buildMuseContext,
   buildOpenApiSpec,
+  extractBearerToken,
+  hashApiToken,
   normalizeType,
   parseServiceAccount,
+  resolveAuthenticatedUid,
   resolveCategory,
   resolveWallet,
   validateMuseTransaction,
@@ -105,6 +109,174 @@ test('authenticateRequest retorna 500 quando configuração do servidor está au
   });
   assert.equal(badJson.ok, false);
   assert.equal(badJson.status, 500);
+});
+
+test('extractBearerToken extrai token Bearer válido e rejeita cabeçalhos ausentes ou malformados', () => {
+  assert.equal(extractBearerToken('Bearer fc_abc123_XYZ-99'), 'fc_abc123_XYZ-99');
+  assert.equal(extractBearerToken('bearer fc_abc123'), 'fc_abc123');
+  assert.equal(extractBearerToken('  BEARER   fc_trimmed  '), 'fc_trimmed');
+
+  assert.equal(extractBearerToken(undefined), null);
+  assert.equal(extractBearerToken(null), null);
+  assert.equal(extractBearerToken(''), null);
+  assert.equal(extractBearerToken('Bearer'), null);
+  assert.equal(extractBearerToken('Bearer    '), null);
+  assert.equal(extractBearerToken('Basic dXNlcjpwYXNz'), null);
+  assert.equal(extractBearerToken('Token fc_abc123'), null);
+  assert.equal(extractBearerToken('Bearer token1 token2'), null);
+});
+
+test('hashApiToken gera SHA-256 hex minúsculo de 64 caracteres e rejeita entradas vazias', () => {
+  const sampleToken = 'fc_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_ab';
+  const expected = createHash('sha256').update(sampleToken, 'utf8').digest('hex');
+
+  const digest = hashApiToken(sampleToken);
+  assert.equal(digest, expected);
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(hashApiToken(sampleToken), digest);
+
+  assert.throws(() => hashApiToken(''));
+  assert.throws(() => hashApiToken('   '));
+  assert.throws(() => hashApiToken(null));
+  assert.throws(() => hashApiToken(undefined));
+});
+
+test('resolveAuthenticatedUid autentica token self-service via Firestore lookup', async () => {
+  const rawToken = 'fc_selfServiceTokenExample1234567890abcdef';
+  const expectedHash = hashApiToken(rawToken);
+  const seenHashes = [];
+
+  const lookupTokenHash = async (hash) => {
+    seenHashes.push(hash);
+    if (hash === expectedHash) {
+      return {
+        uid: 'uid-maria-123',
+        prefix: 'fc_self...cdef',
+        label: 'Meta Muse / WhatsApp',
+        createdAt: '2026-12-11T22:00:00.000Z',
+        lastUsedAt: null,
+      };
+    }
+    return null;
+  };
+
+  const res = await resolveAuthenticatedUid(`Bearer ${rawToken}`, {
+    env: {},
+    lookupTokenHash,
+  });
+
+  assert.deepEqual(res, {
+    ok: true,
+    uid: 'uid-maria-123',
+    tokenHash: expectedHash,
+    source: 'firestore',
+  });
+  assert.deepEqual(seenHashes, [expectedHash]);
+});
+
+test('resolveAuthenticatedUid retorna 401 para token revogado, ausente ou malformado sem consultar Firestore à toa', async () => {
+  let lookupCalls = 0;
+  const lookupTokenHash = async () => {
+    lookupCalls += 1;
+    return null;
+  };
+
+  const missingHeader = await resolveAuthenticatedUid(undefined, { env: {}, lookupTokenHash });
+  assert.equal(missingHeader.ok, false);
+  assert.equal(missingHeader.status, 401);
+  assert.equal(lookupCalls, 0);
+
+  const malformedHeader = await resolveAuthenticatedUid('Basic dXNlcjpwYXNz', { env: {}, lookupTokenHash });
+  assert.equal(malformedHeader.ok, false);
+  assert.equal(malformedHeader.status, 401);
+  assert.equal(lookupCalls, 0);
+
+  const revoked = await resolveAuthenticatedUid('Bearer fc_revoked_token', { env: {}, lookupTokenHash });
+  assert.equal(revoked.ok, false);
+  assert.equal(revoked.status, 401);
+  assert.equal(revoked.error, 'Token de autenticação inválido ou revogado.');
+  assert.equal(lookupCalls, 1);
+
+  const invalidRecord = await resolveAuthenticatedUid('Bearer fc_corrupt_record', {
+    env: {},
+    lookupTokenHash: async () => ({ uid: '   ' }),
+  });
+  assert.equal(invalidRecord.ok, false);
+  assert.equal(invalidRecord.status, 401);
+});
+
+test('resolveAuthenticatedUid suporta fallback estático (env) e modo híbrido env + Firestore', async () => {
+  const env = {
+    FINCONTROL_MUSE_TOKEN: 'legacy-static-token',
+    FINCONTROL_USER_UID: 'uid-legacy',
+    FINCONTROL_MUSE_USERS: JSON.stringify({ 'family-static': 'uid-family' }),
+  };
+
+  let lookupCalls = 0;
+  const selfToken = 'fc_new_self_service_user_token';
+  const selfHash = hashApiToken(selfToken);
+  const lookupTokenHash = async (hash) => {
+    lookupCalls += 1;
+    return hash === selfHash ? { uid: 'uid-self-service' } : null;
+  };
+
+  const staticHit = await resolveAuthenticatedUid('Bearer legacy-static-token', { env, lookupTokenHash });
+  assert.deepEqual(staticHit, { ok: true, uid: 'uid-legacy', source: 'env' });
+  assert.equal(lookupCalls, 0);
+
+  const usersHit = await resolveAuthenticatedUid('Bearer family-static', { env, lookupTokenHash });
+  assert.deepEqual(usersHit, { ok: true, uid: 'uid-family', source: 'env' });
+  assert.equal(lookupCalls, 0);
+
+  const firestoreHit = await resolveAuthenticatedUid(`Bearer ${selfToken}`, { env, lookupTokenHash });
+  assert.deepEqual(firestoreHit, {
+    ok: true,
+    uid: 'uid-self-service',
+    tokenHash: selfHash,
+    source: 'firestore',
+  });
+  assert.equal(lookupCalls, 1);
+
+  const staticOnlyWrong = await resolveAuthenticatedUid('Bearer wrong-token', { env });
+  assert.equal(staticOnlyWrong.ok, false);
+  assert.equal(staticOnlyWrong.status, 401);
+});
+
+test('resolveAuthenticatedUid retorna 500 quando nem env estático nem lookupTokenHash estão disponíveis', async () => {
+  const unconfigured = await resolveAuthenticatedUid('Bearer fc_anything', { env: {} });
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.status, 500);
+
+  const badEnv = await resolveAuthenticatedUid('Bearer fc_anything', {
+    env: { FINCONTROL_MUSE_USERS: 'not-json' },
+    lookupTokenHash: async () => null,
+  });
+  assert.equal(badEnv.ok, false);
+  assert.equal(badEnv.status, 500);
+});
+
+test('uid do lançamento vem sempre do registro do token autenticado e nunca do corpo da requisição', async () => {
+  const rawToken = 'fc_token_owner_alice_1234567890';
+  const hash = hashApiToken(rawToken);
+  const auth = await resolveAuthenticatedUid(`Bearer ${rawToken}`, {
+    env: {},
+    lookupTokenHash: async (h) => (h === hash ? { uid: 'u1' } : null),
+  });
+  assert.equal(auth.ok, true);
+  assert.equal(auth.uid, 'u1');
+
+  const txResult = validateMuseTransaction(
+    {
+      uid: 'uid-atacante-injetado',
+      type: 'expense',
+      val: 55,
+      desc: 'Café',
+    },
+    { uid: auth.uid, groupId: 'grp-1', wallets: WALLETS, categories: USER_CATEGORIES },
+  );
+  assert.equal(txResult.ok, true);
+  assert.equal(txResult.payload.uid, 'u1');
+  assert.notEqual(txResult.payload.uid, 'uid-atacante-injetado');
 });
 
 test('normalizeType mapeia sinônimos pt-BR e inglês sem diferenciar caixa ou acentos', () => {
@@ -358,7 +530,25 @@ test('handler api/muse.mjs responde OPTIONS (204), OpenAPI público (200), 405 e
 
   const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
   const prevUid = process.env.FINCONTROL_USER_UID;
+  const prevSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   try {
+    delete process.env.FINCONTROL_MUSE_TOKEN;
+    delete process.env.FINCONTROL_USER_UID;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+    const resUnauthNoEnv = createMockRes();
+    await museHandler({ method: 'GET', headers: {}, url: '/api/muse' }, resUnauthNoEnv);
+    assert.equal(resUnauthNoEnv.statusCode, 401);
+    assert.equal(resUnauthNoEnv.jsonBody.ok, false);
+
+    const resMalformedNoEnv = createMockRes();
+    await museHandler(
+      { method: 'POST', headers: { authorization: 'Basic dXNlcjpwYXNz' }, url: '/api/muse' },
+      resMalformedNoEnv,
+    );
+    assert.equal(resMalformedNoEnv.statusCode, 401);
+    assert.equal(resMalformedNoEnv.jsonBody.ok, false);
+
     process.env.FINCONTROL_MUSE_TOKEN = 'test-token-xyz';
     process.env.FINCONTROL_USER_UID = 'uid-test';
     const resUnauth = createMockRes();
@@ -370,5 +560,7 @@ test('handler api/muse.mjs responde OPTIONS (204), OpenAPI público (200), 405 e
     else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
     if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
     else process.env.FINCONTROL_USER_UID = prevUid;
+    if (prevSa === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSa;
   }
 });

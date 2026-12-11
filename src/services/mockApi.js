@@ -1,3 +1,4 @@
+import { formatTokenPrefix, generateApiToken, sha256Hex } from '../core/browser-token.js';
 import { DEFAULT_CATEGORIES } from '../core/constants.js';
 import { transactionDateFields } from '../core/dates.js';
 import { parseLocalDateInput, toLocalDateInputValue } from '../core/local-date.mjs';
@@ -81,6 +82,7 @@ function seed() {
       { id: 'g2', name: 'Viagem da família', target: 3000, saved: 2100, deadline: toLocalDateInputValue(nextYear), walletId: 'w-casa' },
     ],
     group: { name: 'Família', members, wallets },
+    apiTokens: [],
   };
 }
 
@@ -89,6 +91,7 @@ function load() {
   if (db) return db;
   try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
   if (!db) db = seed();
+  if (!Array.isArray(db.apiTokens)) db.apiTokens = [];
   return db;
 }
 function persist() {
@@ -149,6 +152,41 @@ export const mockApi = {
     const code = String(rawCode || '').trim().toUpperCase();
     if (!code || code.length < 4) throw new Error('Informe um código válido (ex.: FAM-1234).');
     return wait(load().group);
+  },
+
+  async listApiTokens(uid) {
+    const d = load();
+    const targetUid = uid || USER.uid;
+    const list = (d.apiTokens || [])
+      .filter((t) => t.uid === targetUid)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    return wait(list);
+  },
+  async createApiToken(uid, label = 'Meta Muse / WhatsApp') {
+    const d = load();
+    const targetUid = uid || USER.uid;
+    const rawToken = generateApiToken();
+    const tokenHash = await sha256Hex(rawToken);
+    const prefix = formatTokenPrefix(rawToken);
+    const createdAt = new Date().toISOString();
+    const cleanLabel = String(label || '').trim().slice(0, 60) || 'Meta Muse / WhatsApp';
+    const token = {
+      id: tokenHash,
+      uid: targetUid,
+      prefix,
+      label: cleanLabel,
+      createdAt,
+      lastUsedAt: null,
+    };
+    d.apiTokens = [token, ...(d.apiTokens || [])];
+    persist();
+    return wait({ rawToken, token });
+  },
+  async revokeApiToken(tokenHash) {
+    const d = load();
+    d.apiTokens = (d.apiTokens || []).filter((t) => t.id !== tokenHash);
+    persist();
+    return wait(null);
   },
 
   async resetDemo() { db = seed(); persist(); return wait(db); },
