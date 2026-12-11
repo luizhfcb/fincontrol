@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import './HomeHero.css';
 import {
-  Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
+  Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import ChartTooltip from '../components/ChartTooltip.jsx';
 import DonutChart from '../components/DonutChart.jsx';
@@ -36,6 +36,7 @@ export default function Home() {
     walletId, group, modules, goals, openTxModal, fmt, fmtCompact, hideValues,
   } = useApp();
   const [view, setView] = useState('all');
+  const [chartMode, setChartMode] = useState('balance');
 
   const data = useMemo(() => {
     const prevDate = new Date(year, month - 1, 1);
@@ -269,33 +270,107 @@ export default function Home() {
         </section>
 
         <section className="card">
-          <div className="card-head">
+          <div className="card-head home-chart-head">
             <div>
-              <span className="eyebrow-sm">Fluxo de caixa</span>
+              <span className="eyebrow-sm">
+                {chartMode === 'balance' ? 'Saldo líquido' : 'Entradas × Saídas'}
+              </span>
               <h3>Últimos 6 meses</h3>
             </div>
-            <div className="chart-legend">
+            <div className="home-chart-switch" role="group" aria-label="Visualização do fluxo de 6 meses">
+              <button
+                type="button"
+                aria-pressed={chartMode === 'balance'}
+                onClick={() => setChartMode('balance')}
+              >
+                Saldo
+              </button>
+              <button
+                type="button"
+                aria-pressed={chartMode === 'flow'}
+                onClick={() => setChartMode('flow')}
+              >
+                Fluxo
+              </button>
+            </div>
+          </div>
+
+          {chartMode === 'flow' && (
+            <div className="home-chart-legend" aria-hidden="true">
               <span><i className="donut-dot" style={{ background: 'var(--green-strong)' }} /> Receitas</span>
               <span><i className="donut-dot" style={{ background: 'var(--red-strong)' }} /> Despesas</span>
             </div>
-          </div>
+          )}
+
           <div className="chart-box">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={trend} barGap={3} margin={{ top: 8, right: 4, left: 0, bottom: 0 }}>
-                <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="4 4" vertical={false} />
-                <XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fill: 'var(--chart-axis)', fontSize: 12 }} />
-                <YAxis
-                  hide={hideValues}
-                  width={48}
-                  tickLine={false}
-                  axisLine={false}
-                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
-                  tickFormatter={(v) => (hideValues ? '' : fmtCompact(v))}
-                />
-                <Tooltip cursor={{ fill: 'var(--chart-cursor)' }} content={<ChartTooltip fmt={fmt} labelFormatter={(l, p) => `${l} ${p?.[0]?.payload?.year ?? ''}`} />} />
-                <Bar dataKey="income" name="Receitas" fill="var(--green-strong)" radius={[6, 6, 0, 0]} maxBarSize={18} />
-                <Bar dataKey="expense" name="Despesas" fill="var(--red-strong)" radius={[6, 6, 0, 0]} maxBarSize={18} />
-              </BarChart>
+              {chartMode === 'balance' ? (
+                <AreaChart data={trend} margin={{ top: 10, right: 8, left: 2, bottom: 4 }}>
+                  <defs>
+                    <linearGradient id="homeBalanceArea" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.28} />
+                      <stop offset="100%" stopColor="var(--accent)" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="var(--chart-grid)" strokeOpacity={0.85} strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                    tickMargin={6}
+                    height={28}
+                  />
+                  <YAxis
+                    hide={hideValues}
+                    width={58}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                    tickFormatter={(v) => (hideValues ? '' : fmtCompact(v))}
+                  />
+                  <Tooltip
+                    cursor={{ stroke: 'var(--border-strong)', strokeWidth: 1, strokeDasharray: '3 3' }}
+                    content={<ChartTooltip fmt={fmt} labelFormatter={(l, p) => `${l} ${p?.[0]?.payload?.year ?? ''}`} />}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="balance"
+                    name="Saldo líquido"
+                    stroke="var(--accent)"
+                    strokeWidth={2.5}
+                    fill="url(#homeBalanceArea)"
+                    dot={{ r: 3.5, strokeWidth: 2, stroke: 'var(--card-solid)', fill: 'var(--accent)' }}
+                    activeDot={{ r: 5.5, strokeWidth: 2, stroke: 'var(--card-solid)', fill: 'var(--accent)' }}
+                  />
+                </AreaChart>
+              ) : (
+                <BarChart data={trend} barGap={4} margin={{ top: 10, right: 8, left: 2, bottom: 4 }}>
+                  <CartesianGrid stroke="var(--chart-grid)" strokeOpacity={0.85} strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                    tickMargin={6}
+                    height={28}
+                  />
+                  <YAxis
+                    hide={hideValues}
+                    width={58}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                    tickFormatter={(v) => (hideValues ? '' : fmtCompact(v))}
+                  />
+                  <Tooltip
+                    cursor={{ fill: 'var(--chart-cursor)' }}
+                    content={<ChartTooltip fmt={fmt} labelFormatter={(l, p) => `${l} ${p?.[0]?.payload?.year ?? ''}`} />}
+                  />
+                  <Bar dataKey="income" name="Receitas" fill="var(--green-strong)" radius={[6, 6, 0, 0]} maxBarSize={18} />
+                  <Bar dataKey="expense" name="Despesas" fill="var(--red-strong)" radius={[6, 6, 0, 0]} maxBarSize={18} />
+                </BarChart>
+              )}
             </ResponsiveContainer>
           </div>
         </section>

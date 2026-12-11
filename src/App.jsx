@@ -12,6 +12,7 @@ const Modules = lazy(() => import('./pages/Modules.jsx'));
 const More = lazy(() => import('./pages/More.jsx'));
 const Shared = lazy(() => import('./pages/Shared.jsx'));
 const Transactions = lazy(() => import('./pages/Transactions.jsx'));
+const WhatsAppIntegration = lazy(() => import('./pages/WhatsAppIntegration.jsx'));
 
 function BootScreen() {
   return (
@@ -44,6 +45,7 @@ export default function App() {
           <Route path="mais" element={<More />} />
           <Route path="mais/metas" element={<Goals />} />
           <Route path="mais/compartilhamento" element={<Shared />} />
+          <Route path="mais/whatsapp" element={<WhatsAppIntegration />} />
           <Route path="mais/:section" element={<Modules />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>

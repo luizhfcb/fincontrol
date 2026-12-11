@@ -67,6 +67,27 @@ service cloud.firestore {
             || isGroupMember(resource.data.groupId));
     }
 
+    // Tokens de integração pessoal (Meta Muse / WhatsApp) — chave = SHA-256 hex do token
+    match /apiTokens/{tokenHash} {
+      allow create: if isSignedIn()
+        && tokenHash.matches('^[0-9a-f]{64}$')
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.prefix is string
+        && request.resource.data.prefix.size() > 0
+        && request.resource.data.prefix.size() <= 32
+        && request.resource.data.label is string
+        && request.resource.data.label.size() > 0
+        && request.resource.data.label.size() <= 60
+        && request.resource.data.createdAt is string
+        && (!('lastUsedAt' in request.resource.data) || request.resource.data.lastUsedAt == null);
+
+      allow read, delete: if isSignedIn()
+        && resource.data.uid == request.auth.uid;
+
+      // Imutável pelo cliente; apenas o Admin SDK atualiza lastUsedAt
+      allow update: if false;
+    }
+
     // Feedback (mantido do projeto original)
     match /feedback/{docId} {
       allow create: if isSignedIn()

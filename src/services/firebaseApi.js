@@ -1,3 +1,4 @@
+import { getDocs } from 'firebase/firestore';
 import {
   addDoc,
   arrayUnion,
@@ -16,6 +17,7 @@ import {
   updateDoc,
   where,
 } from '../config/firebase.js';
+import { formatTokenPrefix, generateApiToken, sha256Hex } from '../core/browser-token.js';
 import { DEFAULT_CATEGORIES } from '../core/constants.js';
 import { transactionDateFields } from '../core/dates.js';
 import {
@@ -349,5 +351,51 @@ export const firebaseApi = {
     });
     await setDoc(doc(db, 'modules', fbUser.uid), { activeGroupId: groupId }, { merge: true });
     return { ...grp, members: nextMembers, wallets: nextWallets };
+  },
+
+  async listApiTokens(uid) {
+    const { auth, db } = getFirebase();
+    const targetUid = uid || auth.currentUser?.uid;
+    if (!targetUid) return [];
+    const q = query(
+      collection(db, 'apiTokens'),
+      where('uid', '==', targetUid),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  },
+
+  async createApiToken(uid, label = 'Meta Muse / WhatsApp') {
+    const { auth, db } = getFirebase();
+    const targetUid = uid || auth.currentUser?.uid;
+    if (!targetUid) throw new Error('Usuário não autenticado.');
+
+    const rawToken = generateApiToken();
+    const tokenHash = await sha256Hex(rawToken);
+    const prefix = formatTokenPrefix(rawToken);
+    const createdAt = new Date().toISOString();
+    const cleanLabel = String(label || '').trim().slice(0, 60) || 'Meta Muse / WhatsApp';
+
+    const docData = {
+      uid: targetUid,
+      prefix,
+      label: cleanLabel,
+      createdAt,
+      lastUsedAt: null,
+    };
+
+    await setDoc(doc(db, 'apiTokens', tokenHash), docData);
+    return {
+      rawToken,
+      token: { id: tokenHash, ...docData },
+    };
+  },
+
+  async revokeApiToken(tokenHash) {
+    if (!tokenHash) return;
+    const { db } = getFirebase();
+    await deleteDoc(doc(db, 'apiTokens', tokenHash));
   },
 };

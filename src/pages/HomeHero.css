@@ -427,3 +427,57 @@
     padding-top: 8px;
   }
 }
+
+/* =========================================================
+   HOME 6-MONTH CHART HEADER & MODE SWITCHER
+   ========================================================= */
+.home-chart-head {
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.home-chart-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--card2);
+  border: 1px solid var(--border);
+  flex: none;
+}
+
+.home-chart-switch button {
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text2);
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.home-chart-switch button:hover {
+  color: var(--text);
+}
+
+.home-chart-switch button[aria-pressed="true"] {
+  background: var(--accent-grad);
+  color: #FFFFFF;
+  box-shadow: 0 3px 10px -2px rgba(14, 165, 233, 0.35);
+}
+
+.home-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: -4px 0 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text2);
+}
+
+.home-chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}

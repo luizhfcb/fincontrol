@@ -21,6 +21,7 @@ const PAGE_META = {
   '/mais/contas': { title: 'Contas Fixas', sub: 'Checklist de vencimentos do mês' },
   '/mais/estoque': { title: 'Estoque Doméstico', sub: 'Controle de itens essenciais e alertas de reposição' },
   '/mais/categorias': { title: 'Categorias', sub: 'Personalize a classificação dos seus lançamentos' },
+  '/mais/whatsapp': { title: 'WhatsApp & Muse AI', sub: 'Conecte seu WhatsApp para registrar gastos e consultar resumos' },
 };
 
 function isEditableTarget(target) {
@@ -253,6 +254,7 @@ export default function Layout() {
               {stockAlerts > 0 && <span className="sb-badge">{stockAlerts}</span>}
             </NavLink>
             <NavLink to="/mais/categorias" className={nav}><Icon name="tag" /> Categorias</NavLink>
+            <NavLink to="/mais/whatsapp" className={nav}><Icon name="sparkles" /> WhatsApp &amp; Muse AI</NavLink>
             <NavLink to="/mais" end className={nav}><Icon name="more" /> Todos os módulos</NavLink>
           </nav>
         </div>
