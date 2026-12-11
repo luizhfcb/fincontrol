@@ -1,10 +1,29 @@
 import { useApp } from '../context/AppContext.jsx';
-import { CATEGORY_COLORS } from '../core/constants.js';
+import './CategoryIcon.css';
 import Icon from './Icon.jsx';
 
+/** Paleta sólida refinada com alto contraste para ícones brancos (estilo Apple Card). */
+export const CURATED_CATEGORY_COLORS = {
+  Alimentação: '#059669',
+  Transporte: '#0284C7',
+  Saúde: '#EA580C',
+  Lazer: '#7C3AED',
+  Casa: '#DB2777',
+  Trabalho: '#D97706',
+  Assinaturas: '#4F46E5',
+  'Despesa Fixa': '#E11D48',
+  Combustível: '#B45309',
+  Manutenção: '#4338CA',
+  Fornecedor: '#15803D',
+  'Venda de Água': '#0891B2',
+  Entrega: '#2563EB',
+  Outros: '#0D9488',
+};
+
 const PALETTE = [
-  '#38BDF8', '#34D399', '#A78BFA', '#F59E0B', '#FB7185', '#2DD4BF',
-  '#818CF8', '#F472B6', '#F97316', '#22D3EE', '#4ADE80', '#C084FC',
+  '#4F46E5', '#059669', '#0284C7', '#D97706',
+  '#E11D48', '#7C3AED', '#0D9488', '#EA580C',
+  '#2563EB', '#DB2777', '#0891B2', '#9333EA',
 ];
 
 export const CATEGORY_ICON_CHOICES = [
@@ -36,14 +55,31 @@ function fold(str) {
 }
 
 const FIXED_LOWER = Object.fromEntries(
-  Object.entries(CATEGORY_COLORS).map(([k, v]) => [fold(k), v]),
+  Object.entries(CURATED_CATEGORY_COLORS).map(([k, v]) => [fold(k), v]),
 );
 
-/** Cor estável por categoria (mapa conhecido ou hash consistente para personalizadas). */
+/** Garante que cores hex explícitas muito claras escureçam para preservar contraste com ícone branco. */
+function ensureWhiteIconContrast(color, fallback) {
+  if (!color || typeof color !== 'string') return fallback;
+  const hex = color.trim();
+  const match = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!match) return hex;
+  const int = parseInt(match[1], 16);
+  const r = (int >> 16) & 255;
+  const g = (int >> 8) & 255;
+  const b = int & 255;
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  if (lum <= 0.56) return hex;
+  const scale = 0.68;
+  const toHex = (v) => Math.round(v * scale).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+/** Cor estável por categoria (mapa refinado ou hash consistente para personalizadas). */
 export function getCategoryColor(name, type) {
   const key = fold(name);
   if (FIXED_LOWER[key]) return FIXED_LOWER[key];
-  if (!key) return type === 'income' ? '#10B981' : '#38BDF8';
+  if (!key) return type === 'income' ? '#059669' : '#0284C7';
   let hash = 0;
   for (let i = 0; i < key.length; i += 1) {
     hash = ((hash * 31) + key.charCodeAt(i)) >>> 0;
@@ -81,9 +117,8 @@ function getMonogram(name) {
 }
 
 /**
- * Badge vetorial duotone para categorias.
- * Usa ícone escolhido pelo usuário, ou ícone semântico pelo nome,
- * ou monograma tipográfico (ex.: "TE" para "Teste") — nunca seta aleatória nem emoji.
+ * Badge squircle sólido estilo Apple Card para categorias.
+ * Fundo saturado curado com ícone vetorial branco nítido ou monograma tipográfico.
  */
 export default function CategoryBadge({ cat, type, icon, color, size = 'md' }) {
   const ctx = useApp();
@@ -91,18 +126,15 @@ export default function CategoryBadge({ cat, type, icon, color, size = 'md' }) {
     (c) => fold(c.name) === fold(cat),
   )?.icon;
 
-  const resolvedColor = color || getCategoryColor(cat, type);
+  const baseColor = getCategoryColor(cat, type);
+  const resolvedColor = color ? ensureWhiteIconContrast(color, baseColor) : baseColor;
   const iconName = getCategoryIconName(cat, savedIcon);
-  const px = size === 'sm' ? 14 : size === 'xs' ? 13 : 18;
+  const px = size === 'sm' ? 14 : size === 'xs' ? 12 : 18;
 
   return (
     <span
-      className={`cat-badge cat-badge-${size}`}
-      style={{
-        color: resolvedColor,
-        background: `${resolvedColor}1A`,
-        borderColor: `${resolvedColor}38`,
-      }}
+      className={`cat-badge cat-badge-solid cat-badge-${size}`}
+      style={{ backgroundColor: resolvedColor }}
       aria-hidden="true"
     >
       {iconName ? (
