@@ -10,6 +10,7 @@ import {
 import {
   buildMuseContext,
   buildOpenApiSpec,
+  getSaoPauloCalendarDate,
   parseServiceAccount,
   resolveAuthenticatedUid,
   validateMuseTransaction,
@@ -17,6 +18,16 @@ import {
 
 const DEFAULT_BASE_URL = 'https://controlfin1.vercel.app';
 const DEFAULT_RETRY_DELAY_MS = 250;
+const CACHE_TTL_MS = 60_000;
+const CACHE_MAX_ENTRIES = 200;
+const TOUCH_THROTTLE_MS = 15 * 60 * 1000;
+const UNDO_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
+const QUOTA_EXCEEDED_BODY = {
+  ok: false,
+  code: 'FIRESTORE_QUOTA_EXCEEDED',
+  error: 'Limite diário gratuito do Firestore atingido. A cota é renovada às 05:00 (horário de Brasília). Não agende novas tentativas automáticas agora.',
+};
 
 const TRANSIENT_ERROR_CODES = new Set([
   4,
@@ -33,7 +44,47 @@ const TRANSIENT_ERROR_CODES = new Set([
   'FETCH_ERROR',
 ]);
 
+const tokenCache = new Map();
+const workspaceCache = new Map();
+const lastTouchMap = new Map();
+
 let cachedDb = null;
+
+function getCached(cache, key, now = Date.now()) {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (now >= entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setCached(cache, key, value, ttlMs = CACHE_TTL_MS, now = Date.now()) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+function setLastTouch(tokenHash, timestampMs) {
+  if (lastTouchMap.has(tokenHash)) {
+    lastTouchMap.delete(tokenHash);
+  } else if (lastTouchMap.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = lastTouchMap.keys().next().value;
+    if (oldestKey !== undefined) lastTouchMap.delete(oldestKey);
+  }
+  lastTouchMap.set(tokenHash, timestampMs);
+}
+
+export function _clearMuseCaches() {
+  tokenCache.clear();
+  workspaceCache.clear();
+  lastTouchMap.clear();
+}
 
 function getDb() {
   if (cachedDb) return cachedDb;
@@ -50,8 +101,34 @@ function getDb() {
   return cachedDb;
 }
 
+export function isQuotaExceededError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const codes = [err.code, err.cause?.code];
+  for (const code of codes) {
+    if (code === 8 || code === '8') return true;
+    if (typeof code === 'string' && code.toUpperCase() === 'RESOURCE_EXHAUSTED') return true;
+  }
+  const messages = [err.message, err.cause?.message];
+  for (const msg of messages) {
+    if (typeof msg === 'string' && /quota exceeded|resource_exhausted/i.test(msg)) return true;
+  }
+  return false;
+}
+
+function isFailedPreconditionError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const codes = [err.code, err.cause?.code];
+  for (const code of codes) {
+    if (code === 9 || code === '9') return true;
+    if (typeof code === 'string' && code.toUpperCase() === 'FAILED_PRECONDITION') return true;
+  }
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /failed_precondition/i.test(msg);
+}
+
 export function isTransientFirestoreError(err) {
   if (!err || typeof err !== 'object') return false;
+  if (isQuotaExceededError(err)) return false;
   const candidates = [err.code, err.cause?.code, err.name, err.cause?.name];
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === null) continue;
@@ -87,13 +164,36 @@ export async function withRetry(fn, retries = 1, delayMs = DEFAULT_RETRY_DELAY_M
   }
 }
 
-export async function touchApiToken(firestore, tokenHash) {
+export async function touchApiToken(firestore, tokenHash, existingLastUsedAt) {
   if (!tokenHash) return;
+  const now = Date.now();
+
+  const lastTouchedMs = lastTouchMap.get(tokenHash);
+  if (typeof lastTouchedMs === 'number' && now - lastTouchedMs < TOUCH_THROTTLE_MS) {
+    return;
+  }
+
+  if (existingLastUsedAt) {
+    const parsedMs = typeof existingLastUsedAt?.toMillis === 'function'
+      ? existingLastUsedAt.toMillis()
+      : Date.parse(String(existingLastUsedAt));
+    if (Number.isFinite(parsedMs) && now - parsedMs < TOUCH_THROTTLE_MS) {
+      setLastTouch(tokenHash, parsedMs);
+      return;
+    }
+  }
+
+  const nowIso = new Date(now).toISOString();
   try {
     await firestore
       .collection('apiTokens')
       .doc(tokenHash)
-      .update({ lastUsedAt: new Date().toISOString() });
+      .update({ lastUsedAt: nowIso });
+    setLastTouch(tokenHash, now);
+    const cached = getCached(tokenCache, tokenHash, now);
+    if (cached && typeof cached === 'object') {
+      cached.lastUsedAt = nowIso;
+    }
   } catch (err) {
     console.warn('[api/muse] touchApiToken failed', {
       code: err?.code,
@@ -187,11 +287,21 @@ function formatBrl(value) {
   });
 }
 
-function cutoffIso(now = new Date()) {
-  return new Date(now.getFullYear(), now.getMonth() - 11, 1).toISOString();
+function computePaddedMonthWindow(month1to12, year) {
+  const monthIndex = month1to12 - 1;
+  // 1 dia antes do 1º dia do mês em UTC e 1 dia após o último dia em UTC
+  // para garantir cobertura de lançamentos na virada de fuso America/Sao_Paulo (UTC-3).
+  const monthStartIso = new Date(Date.UTC(year, monthIndex, 0, 0, 0, 0, 0)).toISOString();
+  const monthEndIso = new Date(Date.UTC(year, monthIndex + 1, 1, 23, 59, 59, 999)).toISOString();
+  return { monthStartIso, monthEndIso };
 }
 
 async function loadUserWorkspace(db, uid, { retryDelayMs = DEFAULT_RETRY_DELAY_MS } = {}) {
+  const cached = getCached(workspaceCache, uid);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const modSnap = await withRetry(
     () => db.collection('modules').doc(uid).get(),
     1,
@@ -228,13 +338,38 @@ async function loadUserWorkspace(db, uid, { retryDelayMs = DEFAULT_RETRY_DELAY_M
 
   const wallets = visibleWalletsForUser(allGroupWallets, uid);
 
-  return {
+  const workspace = {
     activeGroupId,
     group,
     allGroupWallets,
     wallets,
     categories,
   };
+  setCached(workspaceCache, uid, workspace, CACHE_TTL_MS);
+  return workspace;
+}
+
+async function queryPersonalTransactionsInWindow(db, uid, monthStartIso, monthEndIso, retryDelayMs) {
+  try {
+    return await withRetry(
+      () => db.collection('transactions')
+        .where('uid', '==', uid)
+        .where('date', '>=', monthStartIso)
+        .where('date', '<=', monthEndIso)
+        .get(),
+      1,
+      retryDelayMs,
+    );
+  } catch (err) {
+    if (!isFailedPreconditionError(err)) throw err;
+    return withRetry(
+      () => db.collection('transactions')
+        .where('uid', '==', uid)
+        .get(),
+      1,
+      retryDelayMs,
+    );
+  }
 }
 
 async function handleGetContext(db, uid, query, options = {}) {
@@ -257,32 +392,35 @@ async function handleGetContext(db, uid, query, options = {}) {
     return { status: 400, body: { ok: false, error: yearCheck.error } };
   }
 
+  const sp = getSaoPauloCalendarDate();
+  const targetMonth = monthCheck.value ?? sp.month;
+  const targetYear = yearCheck.value ?? sp.year;
+  const { monthStartIso, monthEndIso } = computePaddedMonthWindow(targetMonth, targetYear);
+
   const { activeGroupId, wallets, categories } = await loadUserWorkspace(db, uid, { retryDelayMs });
-  const cutoff = cutoffIso();
+  const hasSharedWallet = wallets.some((w) => w.id !== PERSONAL_WALLET_ID && Boolean(w.shared));
 
   const [personalSnap, sharedSnap] = await Promise.all([
-    withRetry(
-      () => db.collection('transactions')
-        .where('uid', '==', uid)
-        .get(),
-      1,
-      retryDelayMs,
-    ),
-    withRetry(
-      () => db.collection('transactions')
-        .where('groupId', '==', activeGroupId)
-        .get(),
-      1,
-      retryDelayMs,
-    ),
+    queryPersonalTransactionsInWindow(db, uid, monthStartIso, monthEndIso, retryDelayMs),
+    hasSharedWallet
+      ? withRetry(
+          () => db.collection('transactions')
+            .where('groupId', '==', activeGroupId)
+            .get(),
+          1,
+          retryDelayMs,
+        )
+      : Promise.resolve(null),
   ]);
 
   const personalTxs = personalSnap.docs
     .map((d) => ({ id: d.id, ...d.data() }))
-    .filter((t) => !t.date || t.date >= cutoff);
-  const sharedTxs = sharedSnap.docs
-    .map((d) => ({ id: d.id, ...d.data() }))
-    .filter((t) => !t.date || t.date >= cutoff);
+    .filter((t) => !t.date || (t.date >= monthStartIso && t.date <= monthEndIso));
+  const sharedTxs = sharedSnap
+    ? sharedSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((t) => !t.date || (t.date >= monthStartIso && t.date <= monthEndIso))
+    : [];
 
   const merged = mergeTransactions(personalTxs, sharedTxs);
   const visibleTxs = filterVisibleTransactions(merged, uid, wallets);
@@ -291,8 +429,8 @@ async function handleGetContext(db, uid, query, options = {}) {
     transactions: visibleTxs,
     wallets,
     categories,
-    month: monthCheck.value,
-    year: yearCheck.value,
+    month: targetMonth,
+    year: targetYear,
   });
 
   return { status: 200, body: { ok: true, ...context } };
@@ -387,25 +525,42 @@ async function handleDeleteTransaction(db, uid, query, req, options = {}) {
   }
 
   if (isLast) {
-    const snap = await withRetry(
-      () => db.collection('transactions')
-        .where('uid', '==', uid)
-        .get(),
-      1,
-      retryDelayMs,
-    );
-
-    if (snap.empty) {
-      return {
-        status: 404,
-        body: { ok: false, error: 'Nenhum lançamento encontrado para desfazer.' },
-      };
+    const last30DaysIso = new Date(Date.now() - UNDO_LOOKBACK_MS).toISOString();
+    let snap = null;
+    try {
+      snap = await withRetry(
+        () => db.collection('transactions')
+          .where('uid', '==', uid)
+          .where('date', '>=', last30DaysIso)
+          .get(),
+        1,
+        retryDelayMs,
+      );
+    } catch (err) {
+      if (!isFailedPreconditionError(err)) throw err;
     }
 
-    const candidates = snap.docs
-      .map((d) => ({ ref: d.ref, id: d.id, data: d.data() || {} }))
-      .filter((item) => item.data.uid === uid && (item.data.type === 'income' || item.data.type === 'expense'))
-      .sort((a, b) => String(b.data.date || '').localeCompare(String(a.data.date || '')));
+    const extractCandidates = (querySnap) => {
+      const docs = Array.isArray(querySnap?.docs) ? querySnap.docs : [];
+      if (!querySnap || querySnap.empty === true || docs.length === 0) return [];
+      return docs
+        .map((d) => ({ ref: d.ref, id: d.id, data: d.data() || {} }))
+        .filter((item) => item.data.uid === uid && (item.data.type === 'income' || item.data.type === 'expense'))
+        .sort((a, b) => String(b.data.date || '').localeCompare(String(a.data.date || '')));
+    };
+
+    let candidates = extractCandidates(snap);
+
+    if (candidates.length === 0) {
+      const fallbackSnap = await withRetry(
+        () => db.collection('transactions')
+          .where('uid', '==', uid)
+          .get(),
+        1,
+        retryDelayMs,
+      );
+      candidates = extractCandidates(fallbackSnap);
+    }
 
     if (candidates.length === 0) {
       return {
@@ -476,14 +631,25 @@ export function createMuseHandler({
         return db;
       };
 
+      let resolvedTokenRecord = null;
       const lookupTokenHash = async (tokenHash) => {
+        const cached = getCached(tokenCache, tokenHash);
+        if (cached !== undefined) {
+          resolvedTokenRecord = cached;
+          return cached;
+        }
         const snap = await withRetry(
           () => ensureDb().collection('apiTokens').doc(tokenHash).get(),
           1,
           retryDelayMs,
         );
         if (!snap.exists) return null;
-        return snap.data() || null;
+        const data = snap.data() || null;
+        if (data && typeof data === 'object' && typeof data.uid === 'string' && data.uid.trim()) {
+          setCached(tokenCache, tokenHash, data, CACHE_TTL_MS);
+          resolvedTokenRecord = data;
+        }
+        return data;
       };
 
       const auth = await resolveAuthenticatedUid(req.headers?.authorization, {
@@ -497,7 +663,7 @@ export function createMuseHandler({
 
       const firestore = ensureDb();
       const touchPromise = auth.source === 'firestore' && auth.tokenHash
-        ? touchApiToken(firestore, auth.tokenHash)
+        ? touchApiToken(firestore, auth.tokenHash, resolvedTokenRecord?.lastUsedAt)
         : Promise.resolve();
 
       let result;
@@ -523,6 +689,10 @@ export function createMuseHandler({
         name: err?.name,
         message: err?.message,
       });
+      if (isQuotaExceededError(err)) {
+        res.status(429).json(QUOTA_EXCEEDED_BODY);
+        return;
+      }
       res.status(500).json({ ok: false, error: 'Erro interno ao processar a solicitação.' });
     }
   };
