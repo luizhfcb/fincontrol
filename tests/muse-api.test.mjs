@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import museHandler, {
+  _clearMuseCaches,
   createMuseHandler,
+  isQuotaExceededError,
   isTransientFirestoreError,
   touchApiToken,
   withRetry,
@@ -638,6 +640,7 @@ test('withRetry faz retry em erro transitório e não repete erro permanente', a
 });
 
 test('touchApiToken atualiza lastUsedAt e absorve falhas sem lançar exceção', async () => {
+  _clearMuseCaches();
   const updates = [];
   const okDb = {
     collection(name) {
@@ -680,10 +683,12 @@ test('touchApiToken atualiza lastUsedAt e absorve falhas sem lançar exceção',
     await assert.doesNotReject(() => touchApiToken(failingDb, 'hash-fail'));
   } finally {
     console.warn = prevWarn;
+    _clearMuseCaches();
   }
 });
 
-test('createMuseHandler GET faz retry transitório, evita índice composto e aguarda lastUsedAt antes de responder', async () => {
+test('createMuseHandler GET faz fallback em FAILED_PRECONDITION, retry transitório e aguarda lastUsedAt antes de responder', async () => {
+  _clearMuseCaches();
   const rawToken = 'fc_stability_test_token_123456';
   const tokenHash = hashApiToken(rawToken);
   const events = [];
@@ -843,11 +848,18 @@ test('createMuseHandler GET faz retry transitório, evita índice composto e agu
     assert.equal(res.jsonBody.ok, true);
     assert.equal(tokenLookupCalls, 2);
     assert.equal(txQueryCalls, 2);
-    assert.ok(recordedQueries.every((filters) => filters.length === 1), 'não deve fazer query composta');
+    assert.equal(recordedQueries.length, 3, 'deve tentar janela de data e cair para fallback uid com retry');
+    assert.equal(recordedQueries[0].length, 3, 'primeira query tenta filtro composto (uid, date >=, date <=)');
+    assert.ok(recordedQueries.slice(1).every((filters) => filters.length === 1 && filters[0].field === 'uid'));
+    assert.ok(
+      recordedQueries.every((filters) => filters.every((f) => f.field !== 'groupId')),
+      'não deve consultar groupId quando usuário só possui carteira pessoal',
+    );
     assert.equal(res.jsonBody.recentTransactions.length, 1);
     assert.equal(res.jsonBody.recentTransactions[0].id, 'tx-recent');
     assert.deepEqual(events, ['touchApiToken:done', 'res.json']);
   } finally {
+    _clearMuseCaches();
     if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
     else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
     if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
@@ -858,6 +870,7 @@ test('createMuseHandler GET faz retry transitório, evita índice composto e agu
 });
 
 test('createMuseHandler POST não repete add() não-idempotente e loga erro estruturado sem vazar detalhes', async () => {
+  _clearMuseCaches();
   let addCalls = 0;
   const logged = [];
   const mockDb = {
@@ -920,7 +933,605 @@ test('createMuseHandler POST não repete add() não-idempotente e loga erro estr
       message: 'DEADLINE_EXCEEDED: write timed out',
     });
   } finally {
+    _clearMuseCaches();
     console.error = prevError;
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
+  }
+});
+
+test('isQuotaExceededError detecta erros de cota Firestore e isTransientFirestoreError nunca faz retry deles', async () => {
+  const quotaErrors = [
+    { code: 8, message: '8 RESOURCE_EXHAUSTED: Quota exceeded.' },
+    { code: '8', message: 'Quota exceeded.' },
+    { code: 'RESOURCE_EXHAUSTED', message: 'Daily limit reached' },
+    { code: 'resource_exhausted', message: 'Limit' },
+    new Error('Quota exceeded.'),
+    new Error('Firestore RESOURCE_EXHAUSTED'),
+    { code: 14, message: 'Quota exceeded.' }, // mesmo com code 14, quota nunca é transitório
+  ];
+
+  for (const err of quotaErrors) {
+    assert.equal(isQuotaExceededError(err), true, `deveria detectar cota em ${JSON.stringify(err)}`);
+    assert.equal(isTransientFirestoreError(err), false, `não deveria tratar cota como transitório: ${JSON.stringify(err)}`);
+  }
+
+  for (const err of [
+    null,
+    undefined,
+    new Error('Generic failure'),
+    { code: 14, message: '14 UNAVAILABLE' },
+    { code: 7, message: 'PERMISSION_DENIED' },
+    { code: 9, message: 'FAILED_PRECONDITION' },
+  ]) {
+    assert.equal(isQuotaExceededError(err), false, `não deveria detectar cota em ${JSON.stringify(err)}`);
+  }
+
+  let attempts = 0;
+  await assert.rejects(
+    () => withRetry(async () => {
+      attempts += 1;
+      const err = new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.');
+      err.code = 8;
+      throw err;
+    }, 3, 0),
+    /Quota exceeded/,
+  );
+  assert.equal(attempts, 1, 'withRetry não deve repetir chamadas quando cota é excedida');
+});
+
+test('createMuseHandler retorna HTTP 429 com FIRESTORE_QUOTA_EXCEEDED quando Firestore atinge limite de cota', async () => {
+  _clearMuseCaches();
+  let getCalls = 0;
+  const mockDb = {
+    collection() {
+      return {
+        doc() {
+          return {
+            async get() {
+              getCalls += 1;
+              const err = new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.');
+              err.code = 8;
+              throw err;
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  const prevUsers = process.env.FINCONTROL_MUSE_USERS;
+  const prevError = console.error;
+  delete process.env.FINCONTROL_MUSE_TOKEN;
+  delete process.env.FINCONTROL_USER_UID;
+  delete process.env.FINCONTROL_MUSE_USERS;
+  console.error = () => {};
+
+  try {
+    const handler = createMuseHandler({ getDb: () => mockDb, retryDelayMs: 0 });
+    const res = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: 'Bearer fc_quota_test_token' },
+        query: { action: 'context' },
+        url: '/api/muse?action=context',
+      },
+      res,
+    );
+
+    assert.equal(getCalls, 1, 'não deve fazer retry em erro de cota');
+    assert.equal(res.statusCode, 429);
+    assert.deepEqual(res.jsonBody, {
+      ok: false,
+      code: 'FIRESTORE_QUOTA_EXCEEDED',
+      error: 'Limite diário gratuito do Firestore atingido. A cota é renovada às 05:00 (horário de Brasília). Não agende novas tentativas automáticas agora.',
+    });
+  } finally {
+    _clearMuseCaches();
+    console.error = prevError;
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
+    if (prevUsers === undefined) delete process.env.FINCONTROL_MUSE_USERS;
+    else process.env.FINCONTROL_MUSE_USERS = prevUsers;
+  }
+});
+
+test('touchApiToken aplica throttle de 15 minutos via cache em memória e via existingLastUsedAt', async () => {
+  _clearMuseCaches();
+  const updates = [];
+  const mockDb = {
+    collection(name) {
+      return {
+        doc(id) {
+          return {
+            async update(payload) {
+              updates.push({ name, id, payload });
+            },
+          };
+        },
+      };
+    },
+  };
+
+  try {
+    // 1. Primeira chamada sem existingLastUsedAt -> escreve
+    await touchApiToken(mockDb, 'hash-throttle-1');
+    assert.equal(updates.length, 1);
+
+    // 2. Segunda chamada imediata para o mesmo hash -> pula via lastTouchMap
+    await touchApiToken(mockDb, 'hash-throttle-1');
+    assert.equal(updates.length, 1);
+
+    // 3. Hash novo mas com existingLastUsedAt há 5 minutos -> pula sem escrever
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    await touchApiToken(mockDb, 'hash-throttle-recent', fiveMinAgo);
+    assert.equal(updates.length, 1);
+
+    // 4. Hash novo com existingLastUsedAt há 20 minutos -> escreve
+    const twentyMinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    await touchApiToken(mockDb, 'hash-throttle-stale', twentyMinAgo);
+    assert.equal(updates.length, 2);
+    assert.equal(updates[1].id, 'hash-throttle-stale');
+
+    // 5. Segunda chamada para o hash recém-atualizado -> pula
+    await touchApiToken(mockDb, 'hash-throttle-stale', twentyMinAgo);
+    assert.equal(updates.length, 2);
+  } finally {
+    _clearMuseCaches();
+  }
+});
+
+test('handleGetContext pula query groupId para usuário só-pessoal, usa janela de data (uid, date) e faz cache de token/workspace', async () => {
+  _clearMuseCaches();
+  const rawToken = 'fc_context_opt_token_12345';
+  const tokenHash = hashApiToken(rawToken);
+  const recordedQueries = [];
+  const counts = { tokenReads: 0, tokenUpdates: 0, moduleReads: 0, groupReads: 0 };
+
+  const mockDb = {
+    collection(name) {
+      if (name === 'apiTokens') {
+        return {
+          doc(id) {
+            return {
+              async get() {
+                counts.tokenReads += 1;
+                return id === tokenHash
+                  ? {
+                      exists: true,
+                      data: () => ({
+                        uid: 'u-opt-personal',
+                        lastUsedAt: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
+                      }),
+                    }
+                  : { exists: false, data: () => null };
+              },
+              async update() {
+                counts.tokenUpdates += 1;
+              },
+            };
+          },
+        };
+      }
+      if (name === 'modules') {
+        return {
+          doc() {
+            return {
+              async get() {
+                counts.moduleReads += 1;
+                return { exists: true, data: () => ({ activeGroupId: 'u-opt-personal', categories: [] }) };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'groups') {
+        return {
+          doc() {
+            return {
+              async get() {
+                counts.groupReads += 1;
+                return { exists: false, data: () => null };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'transactions') {
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            recordedQueries.push(filters);
+            return {
+              docs: [
+                {
+                  id: 'tx-apr-edge',
+                  data: () => ({
+                    uid: 'u-opt-personal',
+                    type: 'expense',
+                    val: 50,
+                    desc: 'Jantar 30/04 à noite',
+                    cat: 'Alimentação',
+                    walletId: 'w-pessoal',
+                    month: 3,
+                    year: 2026,
+                    // 2026-04-30 23:00 BRT = 2026-05-01T02:00:00.000Z
+                    date: '2026-05-01T02:00:00.000Z',
+                  }),
+                },
+              ],
+            };
+          },
+        });
+        return makeQuery();
+      }
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  const prevUsers = process.env.FINCONTROL_MUSE_USERS;
+  delete process.env.FINCONTROL_MUSE_TOKEN;
+  delete process.env.FINCONTROL_USER_UID;
+  delete process.env.FINCONTROL_MUSE_USERS;
+
+  try {
+    const handler = createMuseHandler({ getDb: () => mockDb, retryDelayMs: 0 });
+    const res1 = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${rawToken}` },
+        query: { action: 'context', month: '4', year: '2026' },
+        url: '/api/muse?action=context&month=4&year=2026',
+      },
+      res1,
+    );
+
+    assert.equal(res1.statusCode, 200);
+    assert.equal(res1.jsonBody.ok, true);
+    assert.equal(res1.jsonBody.month, 4);
+    assert.equal(res1.jsonBody.year, 2026);
+    assert.equal(res1.jsonBody.summary.expense, 50);
+    assert.equal(res1.jsonBody.recentTransactions.length, 1);
+
+    // Verifica que APENAS a query pessoal com janela de data foi executada (sem groupId)
+    assert.equal(recordedQueries.length, 1);
+    assert.deepEqual(recordedQueries[0], [
+      { field: 'uid', op: '==', value: 'u-opt-personal' },
+      { field: 'date', op: '>=', value: '2026-03-31T00:00:00.000Z' },
+      { field: 'date', op: '<=', value: '2026-05-01T23:59:59.999Z' },
+    ]);
+
+    // Token tinha lastUsedAt há 2 min -> não atualizou lastUsedAt
+    assert.equal(counts.tokenUpdates, 0);
+    assert.equal(counts.tokenReads, 1);
+    assert.equal(counts.moduleReads, 1);
+    assert.equal(counts.groupReads, 1);
+
+    // Segunda chamada dentro de 60s -> hit em tokenCache e workspaceCache (0 leituras extras de token/modules/groups)
+    const res2 = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${rawToken}` },
+        query: { action: 'context', month: '4', year: '2026' },
+        url: '/api/muse?action=context&month=4&year=2026',
+      },
+      res2,
+    );
+    assert.equal(res2.statusCode, 200);
+    assert.equal(counts.tokenReads, 1);
+    assert.equal(counts.moduleReads, 1);
+    assert.equal(counts.groupReads, 1);
+    assert.equal(counts.tokenUpdates, 0);
+
+    // Token inválido NUNCA é cacheado: se criado logo depois, autentica imediatamente
+    const resInvalid = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: 'Bearer fc_nonexistent_yet' },
+        query: { action: 'context' },
+        url: '/api/muse?action=context',
+      },
+      resInvalid,
+    );
+    assert.equal(resInvalid.statusCode, 401);
+    assert.equal(counts.tokenReads, 2);
+
+    const resInvalidAgain = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: 'Bearer fc_nonexistent_yet' },
+        query: { action: 'context' },
+        url: '/api/muse?action=context',
+      },
+      resInvalidAgain,
+    );
+    assert.equal(resInvalidAgain.statusCode, 401);
+    assert.equal(counts.tokenReads, 3, 'token inválido/null não deve ficar em cache');
+  } finally {
+    _clearMuseCaches();
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
+    if (prevUsers === undefined) delete process.env.FINCONTROL_MUSE_USERS;
+    else process.env.FINCONTROL_MUSE_USERS = prevUsers;
+  }
+});
+
+test('handleGetContext consulta groupId quando usuário possui carteira compartilhada', async () => {
+  _clearMuseCaches();
+  const recordedQueries = [];
+  const mockDb = {
+    collection(name) {
+      if (name === 'modules') {
+        return {
+          doc() {
+            return {
+              async get() {
+                return { exists: true, data: () => ({ activeGroupId: 'grp-shared', categories: [] }) };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'groups') {
+        return {
+          doc() {
+            return {
+              async get() {
+                return {
+                  exists: true,
+                  id: 'grp-shared',
+                  data: () => ({
+                    memberUids: ['u-shared', 'u-partner'],
+                    wallets: [
+                      { id: 'w-pessoal', name: 'Pessoal', shared: false, memberIds: ['u-shared'] },
+                      { id: 'w-casa', name: 'Casa', shared: true, memberIds: ['u-shared', 'u-partner'] },
+                    ],
+                  }),
+                };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'transactions') {
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            recordedQueries.push(filters);
+            return { docs: [] };
+          },
+        });
+        return makeQuery();
+      }
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  process.env.FINCONTROL_MUSE_TOKEN = 'shared-test-token';
+  process.env.FINCONTROL_USER_UID = 'u-shared';
+
+  try {
+    const handler = createMuseHandler({ getDb: () => mockDb, retryDelayMs: 0 });
+    const res = createMockRes();
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: 'Bearer shared-test-token' },
+        query: { action: 'context', month: '4', year: '2026' },
+        url: '/api/muse?action=context&month=4&year=2026',
+      },
+      res,
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(recordedQueries.length, 2);
+    assert.ok(recordedQueries.some((q) => q.some((f) => f.field === 'groupId' && f.value === 'grp-shared')));
+    assert.ok(recordedQueries.some((q) => q.some((f) => f.field === 'uid') && q.some((f) => f.field === 'date')));
+  } finally {
+    _clearMuseCaches();
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
+  }
+});
+
+test('DELETE ?last=true consulta últimos 30 dias primeiro e faz fallback apenas quando vazio ou FAILED_PRECONDITION', async () => {
+  _clearMuseCaches();
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  process.env.FINCONTROL_MUSE_TOKEN = 'undo-test-token';
+  process.env.FINCONTROL_USER_UID = 'u-undo';
+
+  try {
+    // Caso 1: existe lançamento recente (últimos 30 dias) -> 1 única query, sem fallback
+    const queriesCase1 = [];
+    const deletedIds1 = [];
+    const dbRecent = {
+      collection(name) {
+        assert.equal(name, 'transactions');
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            queriesCase1.push(filters);
+            return {
+              empty: false,
+              docs: [
+                {
+                  id: 'tx-latest',
+                  ref: { async delete() { deletedIds1.push('tx-latest'); } },
+                  data: () => ({
+                    uid: 'u-undo',
+                    type: 'expense',
+                    val: 35,
+                    desc: 'Padaria',
+                    cat: 'Alimentação',
+                    walletId: 'w-pessoal',
+                    date: new Date().toISOString(),
+                  }),
+                },
+              ],
+            };
+          },
+        });
+        return makeQuery();
+      },
+    };
+
+    const handler1 = createMuseHandler({ getDb: () => dbRecent, retryDelayMs: 0 });
+    const res1 = createMockRes();
+    await handler1(
+      {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer undo-test-token' },
+        query: { last: 'true' },
+        url: '/api/muse?last=true',
+      },
+      res1,
+    );
+    assert.equal(res1.statusCode, 200);
+    assert.equal(res1.jsonBody.deleted.id, 'tx-latest');
+    assert.deepEqual(deletedIds1, ['tx-latest']);
+    assert.equal(queriesCase1.length, 1);
+    assert.equal(queriesCase1[0].length, 2);
+    assert.equal(queriesCase1[0][0].field, 'uid');
+    assert.equal(queriesCase1[0][1].field, 'date');
+    assert.equal(queriesCase1[0][1].op, '>=');
+
+    // Caso 2: janela de 30 dias vazia -> faz fallback para query sem filtro de data
+    const queriesCase2 = [];
+    const deletedIds2 = [];
+    const dbEmptyRecent = {
+      collection() {
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            queriesCase2.push(filters);
+            if (filters.length > 1) {
+              return { empty: true, docs: [] };
+            }
+            return {
+              empty: false,
+              docs: [
+                {
+                  id: 'tx-older',
+                  ref: { async delete() { deletedIds2.push('tx-older'); } },
+                  data: () => ({
+                    uid: 'u-undo',
+                    type: 'income',
+                    val: 200,
+                    desc: 'Freela antigo',
+                    cat: 'Trabalho',
+                    walletId: 'w-pessoal',
+                    date: '2025-01-10T12:00:00.000Z',
+                  }),
+                },
+              ],
+            };
+          },
+        });
+        return makeQuery();
+      },
+    };
+
+    const handler2 = createMuseHandler({ getDb: () => dbEmptyRecent, retryDelayMs: 0 });
+    const res2 = createMockRes();
+    await handler2(
+      {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer undo-test-token' },
+        query: { last: 'true' },
+        url: '/api/muse?last=true',
+      },
+      res2,
+    );
+    assert.equal(res2.statusCode, 200);
+    assert.equal(res2.jsonBody.deleted.id, 'tx-older');
+    assert.deepEqual(deletedIds2, ['tx-older']);
+    assert.equal(queriesCase2.length, 2);
+    assert.equal(queriesCase2[0].length, 2);
+    assert.equal(queriesCase2[1].length, 1);
+
+    // Caso 3: FAILED_PRECONDITION (code 9) na janela de 30 dias -> faz fallback limpo
+    const queriesCase3 = [];
+    const dbMissingIndex = {
+      collection() {
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            queriesCase3.push(filters);
+            if (filters.length > 1) {
+              const err = new Error('FAILED_PRECONDITION: index missing');
+              err.code = 9;
+              throw err;
+            }
+            return {
+              empty: false,
+              docs: [
+                {
+                  id: 'tx-fallback',
+                  ref: { async delete() {} },
+                  data: () => ({
+                    uid: 'u-undo',
+                    type: 'expense',
+                    val: 15,
+                    desc: 'Café',
+                    cat: 'Alimentação',
+                    walletId: 'w-pessoal',
+                    date: '2026-04-01T12:00:00.000Z',
+                  }),
+                },
+              ],
+            };
+          },
+        });
+        return makeQuery();
+      },
+    };
+
+    const handler3 = createMuseHandler({ getDb: () => dbMissingIndex, retryDelayMs: 0 });
+    const res3 = createMockRes();
+    await handler3(
+      {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer undo-test-token' },
+        query: { last: 'true' },
+        url: '/api/muse?last=true',
+      },
+      res3,
+    );
+    assert.equal(res3.statusCode, 200);
+    assert.equal(res3.jsonBody.deleted.id, 'tx-fallback');
+    assert.equal(queriesCase3.length, 2);
+  } finally {
+    _clearMuseCaches();
     if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
     else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
     if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
