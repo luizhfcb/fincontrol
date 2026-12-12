@@ -1,5 +1,5 @@
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, initializeFirestore } from 'firebase-admin/firestore';
 import {
   PERSONAL_WALLET_ID,
   buildDefaultGroup,
@@ -16,14 +16,91 @@ import {
 } from '../src/core/muse-api.mjs';
 
 const DEFAULT_BASE_URL = 'https://controlfin1.vercel.app';
+const DEFAULT_RETRY_DELAY_MS = 250;
+
+const TRANSIENT_ERROR_CODES = new Set([
+  4,
+  10,
+  14,
+  '4',
+  '10',
+  '14',
+  'DEADLINE_EXCEEDED',
+  'ABORTED',
+  'UNAVAILABLE',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'FETCH_ERROR',
+]);
+
+let cachedDb = null;
 
 function getDb() {
+  if (cachedDb) return cachedDb;
   const app = getApps().length
     ? getApps()[0]
     : initializeApp({
         credential: cert(parseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)),
       });
-  return getFirestore(app);
+  try {
+    cachedDb = initializeFirestore(app, { preferRest: true });
+  } catch {
+    cachedDb = getFirestore(app);
+  }
+  return cachedDb;
+}
+
+export function isTransientFirestoreError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const candidates = [err.code, err.cause?.code, err.name, err.cause?.name];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    if (TRANSIENT_ERROR_CODES.has(candidate)) return true;
+    if (typeof candidate === 'string' && TRANSIENT_ERROR_CODES.has(candidate.toUpperCase())) {
+      return true;
+    }
+  }
+  const msg = typeof err.message === 'string' ? err.message.toUpperCase() : '';
+  return (
+    msg.includes('UNAVAILABLE')
+    || msg.includes('DEADLINE_EXCEEDED')
+    || msg.includes('ECONNRESET')
+    || msg.includes('ETIMEDOUT')
+    || msg.includes('FETCH_ERROR')
+  );
+}
+
+export async function withRetry(fn, retries = 1, delayMs = DEFAULT_RETRY_DELAY_MS) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= retries || !isTransientFirestoreError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+}
+
+export async function touchApiToken(firestore, tokenHash) {
+  if (!tokenHash) return;
+  try {
+    await firestore
+      .collection('apiTokens')
+      .doc(tokenHash)
+      .update({ lastUsedAt: new Date().toISOString() });
+  } catch (err) {
+    console.warn('[api/muse] touchApiToken failed', {
+      code: err?.code,
+      name: err?.name,
+      message: err?.message,
+    });
+  }
 }
 
 function setCommonHeaders(res, { cacheControl = 'no-store' } = {}) {
@@ -114,15 +191,23 @@ function cutoffIso(now = new Date()) {
   return new Date(now.getFullYear(), now.getMonth() - 11, 1).toISOString();
 }
 
-async function loadUserWorkspace(db, uid) {
-  const modSnap = await db.collection('modules').doc(uid).get();
+async function loadUserWorkspace(db, uid, { retryDelayMs = DEFAULT_RETRY_DELAY_MS } = {}) {
+  const modSnap = await withRetry(
+    () => db.collection('modules').doc(uid).get(),
+    1,
+    retryDelayMs,
+  );
   const modData = modSnap.exists ? (modSnap.data() || {}) : {};
   let activeGroupId = typeof modData.activeGroupId === 'string' && modData.activeGroupId.trim()
     ? modData.activeGroupId.trim()
     : uid;
   const categories = Array.isArray(modData.categories) ? modData.categories : [];
 
-  const groupSnap = await db.collection('groups').doc(activeGroupId).get();
+  const groupSnap = await withRetry(
+    () => db.collection('groups').doc(activeGroupId).get(),
+    1,
+    retryDelayMs,
+  );
   let group = groupSnap.exists
     ? { id: groupSnap.id, ...groupSnap.data() }
     : buildDefaultGroup({ uid });
@@ -152,39 +237,49 @@ async function loadUserWorkspace(db, uid) {
   };
 }
 
-async function handleGetContext(db, uid, query, res) {
+async function handleGetContext(db, uid, query, options = {}) {
+  const { retryDelayMs = DEFAULT_RETRY_DELAY_MS } = options;
   const action = query.action !== undefined ? String(query.action).trim().toLowerCase() : 'context';
   if (action && action !== 'context') {
-    res.status(400).json({ ok: false, error: 'Ação inválida. Use action=context ou action=openapi.' });
-    return;
+    return {
+      status: 400,
+      body: { ok: false, error: 'Ação inválida. Use action=context ou action=openapi.' },
+    };
   }
 
   const monthCheck = parseOptionalInt(query.month, { name: 'month', min: 1, max: 12 });
   if (!monthCheck.ok) {
-    res.status(400).json({ ok: false, error: monthCheck.error });
-    return;
+    return { status: 400, body: { ok: false, error: monthCheck.error } };
   }
 
   const yearCheck = parseOptionalInt(query.year, { name: 'year', min: 2000, max: 2100 });
   if (!yearCheck.ok) {
-    res.status(400).json({ ok: false, error: yearCheck.error });
-    return;
+    return { status: 400, body: { ok: false, error: yearCheck.error } };
   }
 
-  const { activeGroupId, wallets, categories } = await loadUserWorkspace(db, uid);
+  const { activeGroupId, wallets, categories } = await loadUserWorkspace(db, uid, { retryDelayMs });
   const cutoff = cutoffIso();
 
   const [personalSnap, sharedSnap] = await Promise.all([
-    db.collection('transactions')
-      .where('uid', '==', uid)
-      .where('date', '>=', cutoff)
-      .get(),
-    db.collection('transactions')
-      .where('groupId', '==', activeGroupId)
-      .get(),
+    withRetry(
+      () => db.collection('transactions')
+        .where('uid', '==', uid)
+        .get(),
+      1,
+      retryDelayMs,
+    ),
+    withRetry(
+      () => db.collection('transactions')
+        .where('groupId', '==', activeGroupId)
+        .get(),
+      1,
+      retryDelayMs,
+    ),
   ]);
 
-  const personalTxs = personalSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const personalTxs = personalSnap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .filter((t) => !t.date || t.date >= cutoff);
   const sharedTxs = sharedSnap.docs
     .map((d) => ({ id: d.id, ...d.data() }))
     .filter((t) => !t.date || t.date >= cutoff);
@@ -200,17 +295,17 @@ async function handleGetContext(db, uid, query, res) {
     year: yearCheck.value,
   });
 
-  res.status(200).json({ ok: true, ...context });
+  return { status: 200, body: { ok: true, ...context } };
 }
 
-async function handleCreateTransaction(db, uid, req, res) {
+async function handleCreateTransaction(db, uid, req, options = {}) {
+  const { retryDelayMs = DEFAULT_RETRY_DELAY_MS } = options;
   const parsedBody = parseBody(req);
   if (!parsedBody.ok) {
-    res.status(400).json({ ok: false, error: parsedBody.error });
-    return;
+    return { status: 400, body: { ok: false, error: parsedBody.error } };
   }
 
-  const { activeGroupId, allGroupWallets, categories } = await loadUserWorkspace(db, uid);
+  const { activeGroupId, allGroupWallets, categories } = await loadUserWorkspace(db, uid, { retryDelayMs });
 
   const validation = validateMuseTransaction(parsedBody.value, {
     uid,
@@ -220,8 +315,7 @@ async function handleCreateTransaction(db, uid, req, res) {
   });
 
   if (!validation.ok) {
-    res.status(400).json({ ok: false, error: validation.error });
-    return;
+    return { status: 400, body: { ok: false, error: validation.error } };
   }
 
   const { payload, wallet } = validation;
@@ -230,17 +324,21 @@ async function handleCreateTransaction(db, uid, req, res) {
   const typeLabel = payload.type === 'income' ? 'Entrada' : 'Despesa';
   const message = `${typeLabel} registrada: "${payload.desc}" de ${formatBrl(payload.val)} em ${payload.cat} (Carteira ${wallet.name}).`;
 
-  res.status(201).json({
-    ok: true,
-    message,
-    transaction: {
-      id: docRef.id,
-      ...payload,
+  return {
+    status: 201,
+    body: {
+      ok: true,
+      message,
+      transaction: {
+        id: docRef.id,
+        ...payload,
+      },
     },
-  });
+  };
 }
 
-async function handleDeleteTransaction(db, uid, query, req, res) {
+async function handleDeleteTransaction(db, uid, query, req, options = {}) {
+  const { retryDelayMs = DEFAULT_RETRY_DELAY_MS } = options;
   const parsedBody = parseBody(req);
   const body = parsedBody.ok ? parsedBody.value : {};
 
@@ -251,49 +349,57 @@ async function handleDeleteTransaction(db, uid, query, req, res) {
   if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
     const id = String(rawId).trim();
     if (id === '.' || id === '..' || id.includes('/') || id.length > 128) {
-      res.status(400).json({ ok: false, error: 'ID de lançamento inválido.' });
-      return;
+      return { status: 400, body: { ok: false, error: 'ID de lançamento inválido.' } };
     }
 
     const docRef = db.collection('transactions').doc(id);
-    const snap = await docRef.get();
+    const snap = await withRetry(() => docRef.get(), 1, retryDelayMs);
     if (!snap.exists) {
-      res.status(404).json({ ok: false, error: 'Lançamento não encontrado.' });
-      return;
+      return { status: 404, body: { ok: false, error: 'Lançamento não encontrado.' } };
     }
 
     const data = snap.data() || {};
     if (data.uid !== uid) {
-      res.status(403).json({ ok: false, error: 'Você não tem permissão para excluir este lançamento.' });
-      return;
+      return {
+        status: 403,
+        body: { ok: false, error: 'Você não tem permissão para excluir este lançamento.' },
+      };
     }
 
     await docRef.delete();
 
-    res.status(200).json({
-      ok: true,
-      message: `Lançamento "${data.desc || id}" (${formatBrl(data.val)}) excluído com sucesso.`,
-      deleted: {
-        id: snap.id,
-        desc: data.desc || '',
-        val: Number(data.val) || 0,
-        type: data.type || 'expense',
-        cat: data.cat || 'Outros',
-        walletId: data.walletId || PERSONAL_WALLET_ID,
-        date: data.date || '',
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        message: `Lançamento "${data.desc || id}" (${formatBrl(data.val)}) excluído com sucesso.`,
+        deleted: {
+          id: snap.id,
+          desc: data.desc || '',
+          val: Number(data.val) || 0,
+          type: data.type || 'expense',
+          cat: data.cat || 'Outros',
+          walletId: data.walletId || PERSONAL_WALLET_ID,
+          date: data.date || '',
+        },
       },
-    });
-    return;
+    };
   }
 
   if (isLast) {
-    const snap = await db.collection('transactions')
-      .where('uid', '==', uid)
-      .get();
+    const snap = await withRetry(
+      () => db.collection('transactions')
+        .where('uid', '==', uid)
+        .get(),
+      1,
+      retryDelayMs,
+    );
 
     if (snap.empty) {
-      res.status(404).json({ ok: false, error: 'Nenhum lançamento encontrado para desfazer.' });
-      return;
+      return {
+        status: 404,
+        body: { ok: false, error: 'Nenhum lançamento encontrado para desfazer.' },
+      };
     }
 
     const candidates = snap.docs
@@ -302,103 +408,124 @@ async function handleDeleteTransaction(db, uid, query, req, res) {
       .sort((a, b) => String(b.data.date || '').localeCompare(String(a.data.date || '')));
 
     if (candidates.length === 0) {
-      res.status(404).json({ ok: false, error: 'Nenhum lançamento encontrado para desfazer.' });
-      return;
+      return {
+        status: 404,
+        body: { ok: false, error: 'Nenhum lançamento encontrado para desfazer.' },
+      };
     }
 
     const latest = candidates[0];
     await latest.ref.delete();
 
-    res.status(200).json({
-      ok: true,
-      message: `Último lançamento desfeito: "${latest.data.desc || latest.id}" (${formatBrl(latest.data.val)}).`,
-      deleted: {
-        id: latest.id,
-        desc: latest.data.desc || '',
-        val: Number(latest.data.val) || 0,
-        type: latest.data.type,
-        cat: latest.data.cat || 'Outros',
-        walletId: latest.data.walletId || PERSONAL_WALLET_ID,
-        date: latest.data.date || '',
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        message: `Último lançamento desfeito: "${latest.data.desc || latest.id}" (${formatBrl(latest.data.val)}).`,
+        deleted: {
+          id: latest.id,
+          desc: latest.data.desc || '',
+          val: Number(latest.data.val) || 0,
+          type: latest.data.type,
+          cat: latest.data.cat || 'Outros',
+          walletId: latest.data.walletId || PERSONAL_WALLET_ID,
+          date: latest.data.date || '',
+        },
       },
-    });
-    return;
+    };
   }
 
-  res.status(400).json({
-    ok: false,
-    error: 'Informe o parâmetro "id" do lançamento ou "last=true" para desfazer o último.',
-  });
+  return {
+    status: 400,
+    body: {
+      ok: false,
+      error: 'Informe o parâmetro "id" do lançamento ou "last=true" para desfazer o último.',
+    },
+  };
 }
 
-export default async function handler(req, res) {
-  setCommonHeaders(res);
+export function createMuseHandler({
+  getDb: resolveDb = getDb,
+  retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+} = {}) {
+  return async function handler(req, res) {
+    setCommonHeaders(res);
 
-  if (req.method === 'OPTIONS') {
-    res.status(204).end();
-    return;
-  }
-
-  const query = getQueryParams(req);
-
-  if (req.method === 'GET' && String(query.action || '').trim().toLowerCase() === 'openapi') {
-    const baseUrl = deriveBaseUrl(req);
-    res.status(200).json(buildOpenApiSpec(baseUrl));
-    return;
-  }
-
-  if (!['GET', 'POST', 'DELETE'].includes(req.method)) {
-    res.status(405).json({ ok: false, error: 'Método não permitido. Use GET, POST ou DELETE.' });
-    return;
-  }
-
-  try {
-    let db = null;
-    const ensureDb = () => {
-      if (!db) db = getDb();
-      return db;
-    };
-
-    const lookupTokenHash = async (tokenHash) => {
-      const snap = await ensureDb().collection('apiTokens').doc(tokenHash).get();
-      if (!snap.exists) return null;
-      return snap.data() || null;
-    };
-
-    const auth = await resolveAuthenticatedUid(req.headers?.authorization, {
-      env: process.env,
-      lookupTokenHash,
-    });
-    if (!auth.ok) {
-      res.status(auth.status).json({ ok: false, error: auth.error });
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
       return;
     }
 
-    const firestore = ensureDb();
+    const query = getQueryParams(req);
 
-    if (auth.source === 'firestore' && auth.tokenHash) {
-      firestore
-        .collection('apiTokens')
-        .doc(auth.tokenHash)
-        .update({ lastUsedAt: new Date().toISOString() })
-        .catch(() => {});
-    }
-
-    if (req.method === 'GET') {
-      await handleGetContext(firestore, auth.uid, query, res);
+    if (req.method === 'GET' && String(query.action || '').trim().toLowerCase() === 'openapi') {
+      const baseUrl = deriveBaseUrl(req);
+      res.status(200).json(buildOpenApiSpec(baseUrl));
       return;
     }
 
-    if (req.method === 'POST') {
-      await handleCreateTransaction(firestore, auth.uid, req, res);
+    if (!['GET', 'POST', 'DELETE'].includes(req.method)) {
+      res.status(405).json({ ok: false, error: 'Método não permitido. Use GET, POST ou DELETE.' });
       return;
     }
 
-    if (req.method === 'DELETE') {
-      await handleDeleteTransaction(firestore, auth.uid, query, req, res);
+    try {
+      let db = null;
+      const ensureDb = () => {
+        if (!db) db = resolveDb();
+        return db;
+      };
+
+      const lookupTokenHash = async (tokenHash) => {
+        const snap = await withRetry(
+          () => ensureDb().collection('apiTokens').doc(tokenHash).get(),
+          1,
+          retryDelayMs,
+        );
+        if (!snap.exists) return null;
+        return snap.data() || null;
+      };
+
+      const auth = await resolveAuthenticatedUid(req.headers?.authorization, {
+        env: process.env,
+        lookupTokenHash,
+      });
+      if (!auth.ok) {
+        res.status(auth.status).json({ ok: false, error: auth.error });
+        return;
+      }
+
+      const firestore = ensureDb();
+      const touchPromise = auth.source === 'firestore' && auth.tokenHash
+        ? touchApiToken(firestore, auth.tokenHash)
+        : Promise.resolve();
+
+      let result;
+      try {
+        const actionOptions = { retryDelayMs };
+        const actionPromise = req.method === 'GET'
+          ? handleGetContext(firestore, auth.uid, query, actionOptions)
+          : req.method === 'POST'
+            ? handleCreateTransaction(firestore, auth.uid, req, actionOptions)
+            : handleDeleteTransaction(firestore, auth.uid, query, req, actionOptions);
+
+        [result] = await Promise.all([actionPromise, touchPromise]);
+      } finally {
+        await touchPromise;
+      }
+
+      res.status(result.status).json(result.body);
+    } catch (err) {
+      console.error('[api/muse]', {
+        method: req.method,
+        action: query.action,
+        code: err?.code,
+        name: err?.name,
+        message: err?.message,
+      });
+      res.status(500).json({ ok: false, error: 'Erro interno ao processar a solicitação.' });
     }
-  } catch (err) {
-    console.error('[api/muse]', err?.message || 'Erro inesperado');
-    res.status(500).json({ ok: false, error: 'Erro interno ao processar a solicitação.' });
-  }
+  };
 }
+
+export default createMuseHandler();

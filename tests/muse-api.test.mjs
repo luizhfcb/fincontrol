@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import museHandler from '../api/muse.mjs';
+import museHandler, {
+  createMuseHandler,
+  isTransientFirestoreError,
+  touchApiToken,
+  withRetry,
+} from '../api/muse.mjs';
 import {
   authenticateRequest,
   buildMuseContext,
@@ -562,5 +567,363 @@ test('handler api/muse.mjs responde OPTIONS (204), OpenAPI público (200), 405 e
     else process.env.FINCONTROL_USER_UID = prevUid;
     if (prevSa === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
     else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSa;
+  }
+});
+
+test('isTransientFirestoreError identifica códigos transitórios de Firestore e rede', () => {
+  for (const err of [
+    { code: 14, message: '14 UNAVAILABLE' },
+    { code: 'UNAVAILABLE', message: 'Service unavailable' },
+    { code: 4, message: 'Deadline exceeded' },
+    { code: 'DEADLINE_EXCEEDED', message: 'Timeout' },
+    { code: 10, message: 'Aborted' },
+    { code: 'ABORTED', message: 'Aborted' },
+    { code: 'ECONNRESET', message: 'Connection reset' },
+    { code: 'ETIMEDOUT', message: 'Timed out' },
+    { code: 'FETCH_ERROR', message: 'Fetch failed' },
+    { cause: { code: 'ECONNRESET' }, message: 'Wrapped network error' },
+  ]) {
+    assert.equal(isTransientFirestoreError(err), true, `deveria detectar ${JSON.stringify(err)}`);
+  }
+
+  for (const err of [
+    null,
+    undefined,
+    new Error('Erro genérico'),
+    { code: 7, message: 'PERMISSION_DENIED' },
+    { code: 9, message: 'FAILED_PRECONDITION' },
+    { code: 'INVALID_ARGUMENT', message: 'Bad field' },
+  ]) {
+    assert.equal(isTransientFirestoreError(err), false, `não deveria detectar ${JSON.stringify(err)}`);
+  }
+});
+
+test('withRetry faz retry em erro transitório e não repete erro permanente', async () => {
+  let attempts = 0;
+  const recovered = await withRetry(async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      const err = new Error('14 UNAVAILABLE: Connection dropped');
+      err.code = 14;
+      throw err;
+    }
+    return 'ok';
+  }, 1, 0);
+  assert.equal(recovered, 'ok');
+  assert.equal(attempts, 2);
+
+  let permAttempts = 0;
+  await assert.rejects(
+    () => withRetry(async () => {
+      permAttempts += 1;
+      const err = new Error('Permission denied');
+      err.code = 7;
+      throw err;
+    }, 2, 0),
+    /Permission denied/,
+  );
+  assert.equal(permAttempts, 1);
+
+  let exhaustedAttempts = 0;
+  await assert.rejects(
+    () => withRetry(async () => {
+      exhaustedAttempts += 1;
+      const err = new Error('Still unavailable');
+      err.code = 'ECONNRESET';
+      throw err;
+    }, 1, 0),
+    /Still unavailable/,
+  );
+  assert.equal(exhaustedAttempts, 2);
+});
+
+test('touchApiToken atualiza lastUsedAt e absorve falhas sem lançar exceção', async () => {
+  const updates = [];
+  const okDb = {
+    collection(name) {
+      return {
+        doc(id) {
+          return {
+            async update(payload) {
+              updates.push({ name, id, payload });
+            },
+          };
+        },
+      };
+    },
+  };
+
+  await touchApiToken(okDb, 'hash-abc');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].name, 'apiTokens');
+  assert.equal(updates[0].id, 'hash-abc');
+  assert.match(updates[0].payload.lastUsedAt, /^\d{4}-\d{2}-\d{2}T/);
+
+  const prevWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const failingDb = {
+      collection() {
+        return {
+          doc() {
+            return {
+              async update() {
+                const err = new Error('Transient write failure');
+                err.code = 'UNAVAILABLE';
+                throw err;
+              },
+            };
+          },
+        };
+      },
+    };
+    await assert.doesNotReject(() => touchApiToken(failingDb, 'hash-fail'));
+  } finally {
+    console.warn = prevWarn;
+  }
+});
+
+test('createMuseHandler GET faz retry transitório, evita índice composto e aguarda lastUsedAt antes de responder', async () => {
+  const rawToken = 'fc_stability_test_token_123456';
+  const tokenHash = hashApiToken(rawToken);
+  const events = [];
+  const recordedQueries = [];
+  let tokenLookupCalls = 0;
+  let txQueryCalls = 0;
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth();
+  const recentIso = new Date(currentYear, currentMonth, 10, 12, 0, 0).toISOString();
+  const oldIso = new Date(currentYear - 2, 0, 10, 12, 0, 0).toISOString();
+
+  const mockDb = {
+    collection(name) {
+      if (name === 'apiTokens') {
+        return {
+          doc(id) {
+            return {
+              async get() {
+                tokenLookupCalls += 1;
+                if (tokenLookupCalls === 1) {
+                  const err = new Error('14 UNAVAILABLE: stale connection');
+                  err.code = 14;
+                  throw err;
+                }
+                return id === tokenHash
+                  ? { exists: true, data: () => ({ uid: 'u-stable' }) }
+                  : { exists: false, data: () => null };
+              },
+              async update() {
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                events.push('touchApiToken:done');
+              },
+            };
+          },
+        };
+      }
+      if (name === 'modules') {
+        return {
+          doc() {
+            return {
+              async get() {
+                return { exists: true, data: () => ({ activeGroupId: 'u-stable', categories: [] }) };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'groups') {
+        return {
+          doc() {
+            return {
+              async get() {
+                return { exists: false, data: () => null };
+              },
+            };
+          },
+        };
+      }
+      if (name === 'transactions') {
+        const makeQuery = (filters = []) => ({
+          where(field, op, value) {
+            return makeQuery([...filters, { field, op, value }]);
+          },
+          async get() {
+            recordedQueries.push(filters);
+            if (filters.length > 1) {
+              const err = new Error('FAILED_PRECONDITION: requires composite index');
+              err.code = 9;
+              throw err;
+            }
+            const isUidQuery = filters.length === 1 && filters[0].field === 'uid';
+            if (isUidQuery) {
+              txQueryCalls += 1;
+              if (txQueryCalls === 1) {
+                const err = new Error('socket hang up');
+                err.code = 'ECONNRESET';
+                throw err;
+              }
+              return {
+                docs: [
+                  {
+                    id: 'tx-recent',
+                    data: () => ({
+                      uid: 'u-stable',
+                      type: 'expense',
+                      val: 80,
+                      desc: 'Almoço',
+                      cat: 'Alimentação',
+                      walletId: 'w-pessoal',
+                      month: currentMonth,
+                      year: currentYear,
+                      date: recentIso,
+                    }),
+                  },
+                  {
+                    id: 'tx-ancient',
+                    data: () => ({
+                      uid: 'u-stable',
+                      type: 'expense',
+                      val: 999,
+                      desc: 'Muito antigo',
+                      cat: 'Outros',
+                      walletId: 'w-pessoal',
+                      month: 0,
+                      year: currentYear - 2,
+                      date: oldIso,
+                    }),
+                  },
+                ],
+              };
+            }
+            return { docs: [] };
+          },
+        });
+        return makeQuery();
+      }
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  const prevUsers = process.env.FINCONTROL_MUSE_USERS;
+  delete process.env.FINCONTROL_MUSE_TOKEN;
+  delete process.env.FINCONTROL_USER_UID;
+  delete process.env.FINCONTROL_MUSE_USERS;
+
+  try {
+    const handler = createMuseHandler({ getDb: () => mockDb, retryDelayMs: 0 });
+    const baseRes = createMockRes();
+    const res = {
+      ...baseRes,
+      get statusCode() { return baseRes.statusCode; },
+      get jsonBody() { return baseRes.jsonBody; },
+      setHeader(k, v) { baseRes.setHeader(k, v); },
+      status(code) { baseRes.status(code); return this; },
+      json(data) {
+        events.push('res.json');
+        return baseRes.json(data);
+      },
+      end() { return baseRes.end(); },
+    };
+
+    await handler(
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${rawToken}` },
+        query: { month: String(currentMonth + 1), year: String(currentYear) },
+        url: `/api/muse?month=${currentMonth + 1}&year=${currentYear}`,
+      },
+      res,
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.jsonBody.ok, true);
+    assert.equal(tokenLookupCalls, 2);
+    assert.equal(txQueryCalls, 2);
+    assert.ok(recordedQueries.every((filters) => filters.length === 1), 'não deve fazer query composta');
+    assert.equal(res.jsonBody.recentTransactions.length, 1);
+    assert.equal(res.jsonBody.recentTransactions[0].id, 'tx-recent');
+    assert.deepEqual(events, ['touchApiToken:done', 'res.json']);
+  } finally {
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
+    if (prevUsers === undefined) delete process.env.FINCONTROL_MUSE_USERS;
+    else process.env.FINCONTROL_MUSE_USERS = prevUsers;
+  }
+});
+
+test('createMuseHandler POST não repete add() não-idempotente e loga erro estruturado sem vazar detalhes', async () => {
+  let addCalls = 0;
+  const logged = [];
+  const mockDb = {
+    collection(name) {
+      if (name === 'modules' || name === 'groups') {
+        return {
+          doc() {
+            return { async get() { return { exists: false, data: () => null }; } };
+          },
+        };
+      }
+      if (name === 'transactions') {
+        return {
+          async add() {
+            addCalls += 1;
+            const err = new Error('DEADLINE_EXCEEDED: write timed out');
+            err.code = 4;
+            throw err;
+          },
+        };
+      }
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const prevToken = process.env.FINCONTROL_MUSE_TOKEN;
+  const prevUid = process.env.FINCONTROL_USER_UID;
+  const prevError = console.error;
+  process.env.FINCONTROL_MUSE_TOKEN = 'static-post-token';
+  process.env.FINCONTROL_USER_UID = 'u-post';
+  console.error = (...args) => logged.push(args);
+
+  try {
+    const handler = createMuseHandler({ getDb: () => mockDb, retryDelayMs: 0 });
+    const res = createMockRes();
+    await handler(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer static-post-token' },
+        query: { action: 'create' },
+        url: '/api/muse?action=create',
+        body: { type: 'expense', val: 25, desc: 'Café' },
+      },
+      res,
+    );
+
+    assert.equal(addCalls, 1, 'add() não deve sofrer retry cego');
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(res.jsonBody, {
+      ok: false,
+      error: 'Erro interno ao processar a solicitação.',
+    });
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0][0], '[api/muse]');
+    assert.deepEqual(logged[0][1], {
+      method: 'POST',
+      action: 'create',
+      code: 4,
+      name: 'Error',
+      message: 'DEADLINE_EXCEEDED: write timed out',
+    });
+  } finally {
+    console.error = prevError;
+    if (prevToken === undefined) delete process.env.FINCONTROL_MUSE_TOKEN;
+    else process.env.FINCONTROL_MUSE_TOKEN = prevToken;
+    if (prevUid === undefined) delete process.env.FINCONTROL_USER_UID;
+    else process.env.FINCONTROL_USER_UID = prevUid;
   }
 });
